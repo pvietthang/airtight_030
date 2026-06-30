@@ -19,6 +19,12 @@ laser_api_host_url = env.get_env("LASER_API_HOST_URL")
 leak_com = env.get_env("LEAK_COM")
 barcode_com = env.get_env("BARCODE_COM")
 
+
+dmc_internal = None
+dmc_original = None
+request_scan_original = False
+nc_id = None
+line_no = ''
 reset_ui = False
 reset_plc = True
 app_on = True
@@ -44,6 +50,7 @@ def reset_variable():
     han_start_time = None
     han_stop_time = None
     error_log=None
+
 def save_leak(dmc,result,note,air_leak_value):
     global leak_start_time,leak_id
     try:
@@ -160,20 +167,44 @@ def check_dmc_internal(dmc_internal):
             'status':False,
             'message':e
         }
-def create_dmc_original(dmc_internal):
+
+def checkdmc(dmc_internal):
+    global line_no
     try:
+        url='http://192.168.8.57:5000/api/v1/ng_reports/machining_detail'
+        payl={
+            "barcode": dmc_internal,
+            "op": "OP2"
+            }
+        # print(payl)
+        Req = requests.post(url,json=payl)
+        get =  Req.json()
+        # print(get)
+        return get
+    except:
+        Systemp_log(traceback.format_exc()).append_new_line()
+        messagebox.showerror("Lỗi","Lỗi kiểm tra dữ liệu gia công") 
+        return {'status': False, 'message': 'Lỗi kiểm tra dữ liệu gia công'}  
+
+def create_dmc_original(dmc_internal):
+    global line_no
+    try:
+        print("tao dmc orginal")
         with open('serial_no.json', 'r', encoding='utf-8') as f:
             serial_data = json.load(f)
         Mabanve = str(serial_data['A2410030']['Model'])
         PhienBan = str(serial_data['A2410030']['Revision'])
-        Line = str(serial_data['A2410030']['Line'])
         cncprog = str(serial_data['A2410030']['Program'])
+
+        for _ in range(5):
+            if len(line_no) < 3:
+                line_no = '0' + line_no
         payl = {
             'product':'A2410030',
             'dmc_internal':dmc_internal,
             'model':Mabanve,
             'revision': PhienBan,
-            'line': Line,
+            'line': line_no,
             'program': cncprog
         }
         print(api_host_url+'Airtight/'+'create_dmc_original')
@@ -183,11 +214,12 @@ def create_dmc_original(dmc_internal):
     except Exception as e:
         return {
             'status':False,
-            'message':e
+            'message':str(e)
         }
 import socket
 def send_laser_dmc(dmc):
     try:
+        print("send_laser")
         # HOST = laser_api_host_url
         # PORT = 5000
         
@@ -196,15 +228,15 @@ def send_laser_dmc(dmc):
         #     s.sendall(f"{dmc}\n".encode())
 
         #     data = s.recv(1024)
-
         # print("Response:", data.decode()) 
+        print(laser_api_host_url+dmc)
         ret = requests.get(url=laser_api_host_url+dmc)
         print(ret.text)
         return ret.json()
     except Exception as e:
         return {
             'status':False,
-            'message':e
+            'message': str(e)
         }
 reset_variable()
 def selectscan():
@@ -459,12 +491,13 @@ def Machine1():
         c1.disconnect()
     except:
         pass
-def laser_manual(i):
+def laser_manual(event=None):
     if dmc_internal is None:
         messagebox.showerror('Error','Vui lòng nhập mã DMC')
         return
     global dmc_original,error_log
     ret = create_dmc_original(dmc_internal)
+    print(ret)
     if ret['status']:
         dmc_original = ret['data']['dmc_original']
         ret = send_laser_dmc(dmc_original)
@@ -479,7 +512,7 @@ def show_message_error():
         error_log=None
     window.after(1000,show_message_error)
 def read_scanner():
-    global dmc_internal,dmc_original,allow_start,scan_ser,request_scan_original
+    global dmc_internal,dmc_original,allow_start,scan_ser,request_scan_original,line_no,dateshift
     try:
         # Cập nhật giá trị thẻ dán lên label giao diện khi nhận được DMC mới
         cv3_barcode1_internal.config(text=dmc_internal if dmc_internal else "")
@@ -494,12 +527,18 @@ def read_scanner():
             print(data)
             if dmc_internal == None:
                 ret = check_dmc_internal(data.decode().strip())
-                if ret['status']:
+                ret1 = checkdmc(data.decode().strip())
+                if not ret1.get('status'):   # False hoặc None đều bị bắt
+                    messagebox.showerror('Lỗi', 'Không có dữ liệu gia công')
+                    return
+                line_no = ret1["data"]["lineNo"]
+                dateshift = ret1["data"]["dateShift"]
+                if ret['status'] and ret1['status']:
                     dmc_internal = data.decode().strip()
                     allow_start = True
+                    print(line_no,dateshift)
                 else:
                     messagebox.showerror('Error',ret['message'])
-                    window.after(1000,read_scanner)
                     return
             else:
                 if request_scan_original:
@@ -517,18 +556,23 @@ def read_scanner():
                         reset_variable()                    
                     else:
                         if messagebox.askretrycancel('Lỗi','Mã không khớp, thử lại?'):
-                            window.after(1000,read_scanner)
                             return
                         save_han(dmc_scan,'NG','Mã không khớp')
                     request_scan_original = False
                 elif messagebox.askyesno('Cảnh báo','Xác nhận đổi mã DMC'):
                     ret = check_dmc_internal(data.decode().strip())
-                    if ret['status']:
+                    ret1 = checkdmc(data.decode().strip())
+                    if not ret1.get('status'):   # False hoặc None đều bị bắt
+                        messagebox.showerror('Lỗi', 'Không có dữ liệu gia công')
+                        return
+                    line_no = ret1["data"]["lineNo"]
+                    dateshift = ret1["data"]["dateShift"]
+                    if ret['status'] and ret1['status']:
                         dmc_internal = data.decode().strip()
                         allow_start = True
+                        print(line_no,dateshift)
                     else:
                         messagebox.showerror('Error',ret['message'])
-                        window.after(1000,read_scanner)
                         return
     except Exception as e:
         Systemp_log(traceback.format_exc()).append_new_line()
@@ -538,7 +582,8 @@ def read_scanner():
             pass
         errorlbl.config(bg='#f00',text=str(e))
         # messagebox.showinfo("Lỗi",e)
-    window.after(1000,read_scanner)
+    finally:    
+        window.after(1000,read_scanner)
 
 window = Tk()
 window.title('Air Leakage Test - Laser Station')
@@ -566,8 +611,6 @@ img_clock.create_image(10,10,image=img2)
 
 lab_time = Label(window, text=datetime.datetime.now(),font=("bold"))
 lab_time.place(x=1710,y=30)
-
-
 
 
 style = ttk.Style()
