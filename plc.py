@@ -13,6 +13,7 @@ import requests
 import env_variable as env
 import json
 import serial
+
 api_host_url = env.get_env("API_HOST_URL")
 sql_host_url = env.get_env("SQL_HOST_URL")
 laser_api_host_url = env.get_env("LASER_API_HOST_URL")
@@ -585,6 +586,76 @@ def read_scanner():
     finally:    
         window.after(1000,read_scanner)
 
+def update_dmc():
+    def xu_ly_update():
+        dmc_internal_val = et_inter.get().strip()
+        dmc_original_val = et_ori.get().strip()
+
+        if not dmc_internal_val or not dmc_original_val:
+            messagebox.showwarning("Thiếu dữ liệu", "Vui lòng nhập đủ 2 mã")
+            return
+
+        if not messagebox.askyesno("Xác nhận", "Chỉ được Update DMC khi có dữ liệu Laser trên hệ thống.\n\nBạn xác nhận đã có dữ liệu Laser?"):
+            return
+
+        ket_qua = {}
+        loi = []
+
+        # Gọi API 1: update AIR_TIGHT (Barcode)
+        try:
+            res1 = requests.post(
+                f"{api_host_url}Airtight/update_airtight_dmc",
+                json={"Barcode": dmc_original_val, "dmc_internal": dmc_internal_val},
+                timeout=5
+            )
+            data1 = res1.json()
+            if data1.get("status"):
+                ket_qua["AIR_TIGHT"] = "thành công"
+            else:
+                ket_qua["AIR_TIGHT"] = data1.get("message", "thất bại")
+        except Exception as e:
+            loi.append(f"AIR_TIGHT: {e}")
+
+        # Gọi API 2: update DONG_BIN (DMC_product)
+        try:
+            res2 = requests.post(
+                f"{api_host_url}Airtight/update_dongbin_dmc",
+                json={"DMC_product": dmc_original_val, "dmc_internal": dmc_internal_val},
+                timeout=5
+            )
+            data2 = res2.json()
+            if data2.get("status"):
+                ket_qua["DONG_BIN"] = "thành công"
+            else:
+                ket_qua["DONG_BIN"] = data2.get("message", "thất bại")
+        except Exception as e:
+            loi.append(f"DONG_BIN: {e}")
+
+        if loi:
+            messagebox.showerror("Lỗi kết nối", "\n".join(loi))
+            return
+
+        chi_tiet = "\n".join(f"{bang}: {trang_thai}" for bang, trang_thai in ket_qua.items())
+        messagebox.showinfo("Kết quả", f"Đổi '{dmc_internal_val}' -> '{dmc_original_val}'\n\n{chi_tiet}")
+        popup.destroy()
+
+    popup = Toplevel()
+    popup.title("Update DMC")
+    popup.geometry("350x150")
+
+    Label(popup, text="DMC Internal:").grid(row=0, column=0, padx=10, pady=10, sticky="w")
+    et_inter = Entry(popup,width=35)
+    et_inter.grid(row=0, column=1, padx=10, pady=10)
+
+    Label(popup, text="DMC Original:").grid(row=1, column=0, padx=10, pady=10, sticky="w")
+    et_ori = Entry(popup,width=35)
+    et_ori.grid(row=1, column=1, padx=10, pady=10)
+
+    btn_update = Button(popup, text="Update", command=xu_ly_update)
+    btn_update.grid(row=2, column=0, columnspan=2, pady=10)
+
+    et_inter.focus()
+
 window = Tk()
 window.title('Air Leakage Test - Laser Station')
 align_top_center(window, 1920, 1010)
@@ -594,24 +665,25 @@ main_menu = Menu(window)
 window.configure(menu=main_menu)
 
 edit_menu = Menu(main_menu, tearoff=0)
-
+# Tạo thanh menu
+main_menu.add_cascade(label="Settings", menu=edit_menu, font=crfont(20))
+edit_menu.add_command(label="Update DMC", command=update_dmc ,font=crfont(15))
 
 labeltitle = Label(window,text="Air Leakage Test - Laser Station",font=crfont(30),fg='#000000',anchor=W,bg='#F5F5F5')
-labeltitle.place(x=720,y=15)
+labeltitle.place(x=720,y=10)
 
 img_logo = Canvas(window,width=210,height=65,bg='#F5F5F5', highlightthickness=0)
-img_logo.place(x=20,y=5)
+img_logo.place(x=25,y=0)
 img1 = ImageTk.PhotoImage(Image.open('Logo.png'))
 img_logo.create_image(105,30,image=img1)
 
 img_clock= Canvas(window,width=21,height=21,bg='#F5F5F5', highlightthickness=0)
-img_clock.place(x=1680,y=35)
+img_clock.place(x=1680,y=27)
 img2 = ImageTk.PhotoImage(Image.open('Clock.png'),size=(20,20))
 img_clock.create_image(10,10,image=img2)
 
-lab_time = Label(window, text=datetime.datetime.now(),font=("bold"))
-lab_time.place(x=1710,y=30)
-
+lab_time = Label(window, text=str(datetime.datetime.now())[:-7],font=("bold"))
+lab_time.place(x=1710,y=25)
 
 style = ttk.Style()
 
@@ -734,7 +806,7 @@ def update_top10_laser():
     window.after(1000, update_top10_laser)
 
 fr_data_leak = Frame(window,width=930,height=430,bg='#fff', highlightthickness=0)
-fr_data_leak.place(x=20,y=580)
+fr_data_leak.place(x=20,y=560)
 lb_leak_data = Label(fr_data_leak,text="Data Table of Air Leakage",font=crfont(20),fg='#000000',anchor=CENTER,bg='#FFFFFF')
 lb_leak_data.place(x=0,y=10,width=930)
 
@@ -763,7 +835,7 @@ trv_leak.place(x=40, y=60, height=350)
 
 
 fr_data_pin = Frame(window,width=930,height=430,bg='#fff', highlightthickness=0)
-fr_data_pin.place(x=970,y=580)
+fr_data_pin.place(x=970,y=560)
 label_pin = Label(fr_data_pin, text="Data Table of Pin", font=crfont(20), fg='#000000', anchor=CENTER, bg='#FFFFFF')
 label_pin.place(x=0, y=10, width=930)
 
@@ -785,7 +857,7 @@ trv_pin.grid(row=0, column=0, padx=(20, 0), pady=60, sticky="nsew")
 trv_pin.place(x=40, y=60, height=350)
 
 fr_data = Frame(window,width=930,height=480,bg='#fff', highlightthickness=0)
-fr_data.place(x=970,y=80)
+fr_data.place(x=970,y=70)
 cv6_lbl = Label(fr_data,text="Data Table of Laser",font=crfont(20),fg='#000000',anchor=CENTER,bg='#FFFFFF')
 cv6_lbl.place(x=0,y=10,width=930)
 
@@ -811,7 +883,7 @@ trv_laser.grid(row=0, column=0, padx=(20, 0), pady=60, sticky="nsew")
 trv_laser.place(x=40, y=60, height=350)
 
 fr_3d = Frame(window,width=930,height=480,bg='#FFFFFF', highlightthickness=0)
-fr_3d.place(x=20,y=80)
+fr_3d.place(x=20,y=70)
 img_3d = Canvas(fr_3d,width=480,height=340,bg='#FFFFFF', highlightthickness=0)
 img_3d.place(x=10,y=10)
 img3d = ImageTk.PhotoImage(Image.open('01030.jpg').resize((480,340)))
@@ -893,7 +965,6 @@ laser_manual_label.bind("<Button-1>", laser_manual)
 
 fr_barcode = Frame(fr_3d,width=930,height=200,bg='#FFFFFF', highlightthickness=0)
 fr_barcode.place(x=10,y=360)
-
 
 cv_barcode_internal = Canvas(fr_barcode,bg='#EFFBFF', highlightthickness=0)
 cv_barcode_internal.place(x=0,y=0,width=910,height=40) 
