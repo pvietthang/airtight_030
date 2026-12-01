@@ -19,6 +19,21 @@ sql_host_url = env.get_env("SQL_HOST_URL")
 laser_api_host_url = env.get_env("LASER_API_HOST_URL")
 leak_com = env.get_env("LEAK_COM")
 barcode_com = env.get_env("BARCODE_COM")
+scan_ser = None
+leak_ser = None
+scan_flag = False
+meter_flag = False
+master_ok_list = [x.strip() for x in (env.get_env('MASTER_OK') or '').split(',') if x.strip()]
+master_ng_list = [x.strip() for x in (env.get_env('MASTER_NG') or '').split(',') if x.strip()]
+master_mode = None
+write_master_plc = False
+
+def check_is_master(barcode):
+    if barcode in master_ok_list:
+        return "Master OK"
+    if barcode in master_ng_list:
+        return "Master NG"
+    return None
 
 
 dmc_internal = None
@@ -40,6 +55,8 @@ def align_top_center(window, width, height):
     window.geometry('{}x{}+{}+{}'.format(width, height, x, y))
 def reset_variable():
     global leak_start_time, nc_start_time, nc_stop_time, han_start_time, han_stop_time,dmc_internal,dmc_original,reset_ui,reset_plc,allow_start,error_log
+    global master_mode
+    master_mode = None
     reset_plc = True
     reset_ui = True
     allow_start = False
@@ -184,7 +201,6 @@ def checkdmc(dmc_internal):
         return get
     except:
         Systemp_log(traceback.format_exc()).append_new_line()
-        messagebox.showerror("Lỗi","Lỗi kiểm tra dữ liệu gia công") 
         return {'status': False, 'message': 'Lỗi kiểm tra dữ liệu gia công'}  
 
 def create_dmc_original(dmc_internal):
@@ -286,10 +302,9 @@ def selectmeter():
         print(e)
         meter_flag = False
         messagebox.showerror("Lỗi serial", "Không thể kết nối thiết bị đo")
-selectscan()
-selectmeter()
+
 def read_leak():
-    global air_leak_value
+    global air_leak_value, master_mode
     try:
         if not leak_ser.is_open:
             leak_ser.open()
@@ -302,12 +317,16 @@ def read_leak():
             print(air_leak_value)
             result_air_leak = data.decode().strip().split(',')[1][:2]
             print(result_air_leak)
+            note = master_mode if master_mode else ''
             if 'OK' in result_air_leak:
-                ret = save_leak(dmc_internal,'OK','',air_leak_value)
+                ret = save_leak(dmc_internal,'OK',note,air_leak_value)
             elif 'NG' in result_air_leak:
-                ret = save_leak(dmc_internal,'NG','',air_leak_value)
+                ret = save_leak(dmc_internal,'NG',note,air_leak_value)
             if not ret['status']:
                 messagebox.showerror('Error',ret['message'])
+            if master_mode:
+                reset_variable()
+                update_master_ui()
 
     except Exception as e:
         Systemp_log(traceback.format_exc()).append_new_line()
@@ -324,6 +343,7 @@ def Machine1():
     global reset_ui
     global leak_start_time, nc_start_time, nc_stop_time, han_start_time, han_stop_time
     global allow_start,request_scan_original,dmc_original,error_log,reset_plc
+    global write_master_plc
     PLC_IP = '192.168.66.2'
     RACK = 0
     SLOT = 1
@@ -373,6 +393,16 @@ def Machine1():
                 reset_plc = False
             if reset_button or emc_button:
                 reset_variable()
+            if write_master_plc:
+                try:
+                    db60_b = c1.db_read(60, 1, 1)
+                    db60_b = bytearray(db60_b)
+                    db60_b[0] |= (1 << 0)
+                    c1.db_write(60, 1, db60_b)
+                    print("Ghi 1 vao DB60.DBX1.0 (Master Mode)")
+                except Exception as e:
+                    print(f"Lỗi khi ghi DB60.DBX1.0: {e}")
+                write_master_plc = False
             if allow_start:
                 db2_byte = c1.db_read(DB_NUMBER, 0, 1)
                 db2_byte = bytearray(db2_byte)
@@ -496,6 +526,9 @@ def laser_manual(event=None):
     if dmc_internal is None:
         messagebox.showerror('Error','Vui lòng nhập mã DMC')
         return
+    if master_mode:
+        messagebox.showwarning('Cảnh báo', 'Đang ở chế độ Master, không thể chạy Laser Manual')
+        return
     global dmc_original,error_log
     ret = create_dmc_original(dmc_internal)
     print(ret)
@@ -514,36 +547,52 @@ def show_message_error():
     window.after(1000,show_message_error)
 def read_scanner():
     global dmc_internal,dmc_original,allow_start,scan_ser,request_scan_original,line_no,dateshift
+    global master_mode, write_master_plc
     try:
         # Cập nhật giá trị thẻ dán lên label giao diện khi nhận được DMC mới
         cv3_barcode1_internal.config(text=dmc_internal if dmc_internal else "")
         cv3_barcode1_original.config(text=dmc_original if dmc_original else "")
+        update_master_ui()
         if not scan_ser.is_open:
             scan_ser.open()
             errorlbl.config(bg='#0f0',text="Scanner Connected")
         bytesToRead = scan_ser.inWaiting()
         
         data = scan_ser.read(bytesToRead)
-        if len(data) > 0:
+        barcode = data.decode(errors='ignore').strip()
+        if len(barcode) > 0:
             print(data)
             if dmc_internal == None:
-                ret = check_dmc_internal(data.decode().strip())
-                ret1 = checkdmc(data.decode().strip())
+                m_mode = check_is_master(barcode)
+                if m_mode:
+                    dmc_internal = barcode
+                    master_mode = m_mode
+                    write_master_plc = True
+                    allow_start = True
+                    update_master_ui()
+                    scan_ser.reset_input_buffer()
+                    return
+
+                ret = check_dmc_internal(barcode) 
+                ret1 = checkdmc(barcode)
                 if not ret1.get('status'):   # False hoặc None đều bị bắt
+                    scan_ser.reset_input_buffer()  # Xóa sạch dữ liệu còn sót trong cổng COM
                     messagebox.showerror('Lỗi', 'Không có dữ liệu gia công')
                     return
                 line_no = ret1["data"]["lineNo"]
                 dateshift = ret1["data"]["dateShift"]
                 if ret['status'] and ret1['status']:
-                    dmc_internal = data.decode().strip()
+                    dmc_internal = barcode
+                    master_mode = None
                     allow_start = True
                     print(line_no,dateshift)
                 else:
+                    scan_ser.reset_input_buffer()
                     messagebox.showerror('Error',ret['message'])
                     return
             else:
                 if request_scan_original:
-                    dmc_scan = data.decode().strip()
+                    dmc_scan = barcode
                     if dmc_original == dmc_scan:
                         ret = save_han(dmc_scan, 'OK', '')
                         if not ret['status']:
@@ -561,18 +610,32 @@ def read_scanner():
                         save_han(dmc_scan,'NG','Mã không khớp')
                     request_scan_original = False
                 elif messagebox.askyesno('Cảnh báo','Xác nhận đổi mã DMC'):
-                    ret = check_dmc_internal(data.decode().strip())
-                    ret1 = checkdmc(data.decode().strip())
+                    m_mode = check_is_master(barcode)
+                    if m_mode:
+                        dmc_internal = barcode
+                        master_mode = m_mode
+                        write_master_plc = True
+                        allow_start = True
+                        update_master_ui()
+                        scan_ser.reset_input_buffer()
+                        return
+
+                    ret = check_dmc_internal(barcode)
+                    ret1 = checkdmc(barcode)
                     if not ret1.get('status'):   # False hoặc None đều bị bắt
+                        scan_ser.reset_input_buffer()  # Xóa sạch dữ liệu còn sót trong cổng COM
                         messagebox.showerror('Lỗi', 'Không có dữ liệu gia công')
                         return
                     line_no = ret1["data"]["lineNo"]
                     dateshift = ret1["data"]["dateShift"]
                     if ret['status'] and ret1['status']:
-                        dmc_internal = data.decode().strip()
+                        dmc_internal = barcode
+                        master_mode = None
                         allow_start = True
+                        update_master_ui()
                         print(line_no,dateshift)
                     else:
+                        scan_ser.reset_input_buffer()
                         messagebox.showerror('Error',ret['message'])
                         return
     except Exception as e:
@@ -586,7 +649,7 @@ def read_scanner():
     finally:    
         window.after(1000,read_scanner)
 
-def update_dmc():
+def update_dmc(): #chỉ xài được khi đã lưu mã DMC vào hệ thống và kh update đc dmc cho 2 bảng air_tight và đóng pin
     def xu_ly_update():
         dmc_internal_val = et_inter.get().strip()
         dmc_original_val = et_ori.get().strip()
@@ -639,7 +702,8 @@ def update_dmc():
         messagebox.showinfo("Kết quả", f"Đổi '{dmc_internal_val}' -> '{dmc_original_val}'\n\n{chi_tiet}")
         popup.destroy()
 
-    popup = Toplevel()
+    popup = Toplevel(window)
+    popup.grab_set()
     popup.title("Update DMC")
     popup.geometry("350x150")
 
@@ -808,7 +872,7 @@ def update_top10_laser():
 fr_data_leak = Frame(window,width=930,height=430,bg='#fff', highlightthickness=0)
 fr_data_leak.place(x=20,y=560)
 lb_leak_data = Label(fr_data_leak,text="Data Table of Air Leakage",font=crfont(20),fg='#000000',anchor=CENTER,bg='#FFFFFF')
-lb_leak_data.place(x=0,y=10,width=930)
+lb_leak_data.place(x=0,y=5,width=930)
 
 # Định nghĩa lại treeview leak cho đúng các trường thực tế từ API
 # Treeview columns match API fields: "Barcode", "Air_value", "Note", "Quality", "Time_Finish", "Time_Start"
@@ -822,22 +886,22 @@ trv_leak.heading("finish", text="TimeFinish")
 trv_leak.heading("start", text="TimeStart")
 trv_leak.heading("note", text="Note")
 
-trv_leak.column("barcode", anchor=CENTER, width=180)
+trv_leak.column("barcode", anchor=CENTER, width=190)
 trv_leak.column("air", anchor=CENTER, width=60)
 
 trv_leak.column("quality", anchor=CENTER, width=70)
-trv_leak.column("finish", anchor=CENTER, width=160)
-trv_leak.column("start", anchor=CENTER, width=160)
-trv_leak.column("note", anchor=CENTER, width=150)
+trv_leak.column("finish", anchor=CENTER, width=149)
+trv_leak.column("start", anchor=CENTER, width=149)
+trv_leak.column("note", anchor=CENTER, width=160)
 
 trv_leak.grid(row=0, column=0,padx=(20, 0), pady=60, sticky="nsew")
-trv_leak.place(x=40, y=60, height=350)
+trv_leak.place(x=70, y=50, height=360)
 
 
 fr_data_pin = Frame(window,width=930,height=430,bg='#fff', highlightthickness=0)
 fr_data_pin.place(x=970,y=560)
 label_pin = Label(fr_data_pin, text="Data Table of Pin", font=crfont(20), fg='#000000', anchor=CENTER, bg='#FFFFFF')
-label_pin.place(x=0, y=10, width=930)
+label_pin.place(x=0, y=5, width=930)
 
 # Chỉ có các cột như trong ảnh: DMC_product, TimeStart, TimeFinish, Result
 pin_columns = ("dmc_product", "timestart", "timefinish", "result")
@@ -854,23 +918,23 @@ trv_pin.heading("timefinish", text="TimeFinish")
 trv_pin.heading("result", text="Result")
 
 trv_pin.grid(row=0, column=0, padx=(20, 0), pady=60, sticky="nsew")
-trv_pin.place(x=40, y=60, height=350)
+trv_pin.place(x=65, y=50, height=360)
 
 fr_data = Frame(window,width=930,height=480,bg='#fff', highlightthickness=0)
 fr_data.place(x=970,y=70)
 cv6_lbl = Label(fr_data,text="Data Table of Laser",font=crfont(20),fg='#000000',anchor=CENTER,bg='#FFFFFF')
-cv6_lbl.place(x=0,y=10,width=930)
+cv6_lbl.place(x=0,y=5,width=930)
 
 # các cột như này: machine, DMC, dmc_ori, dmc_scan, time_laser, result, status
 laser_columns = ( "dmc", "dmc_ori", "dmc_scan", "time_laser", "result", "status")
 trv_laser = ttk.Treeview(fr_data, columns=laser_columns, show="headings")
 
-trv_laser.column("dmc",        anchor=CENTER, width=180)
-trv_laser.column("dmc_ori",    anchor=CENTER, width=180)
-trv_laser.column("dmc_scan",   anchor=CENTER, width=160)
-trv_laser.column("time_laser", anchor=CENTER, width=150)
+trv_laser.column("dmc",        anchor=CENTER, width=185)
+trv_laser.column("dmc_ori",    anchor=CENTER, width=185)
+trv_laser.column("dmc_scan",   anchor=CENTER, width=185)
+trv_laser.column("time_laser", anchor=CENTER, width=148)
 trv_laser.column("result",     anchor=CENTER, width=60)
-trv_laser.column("status",     anchor=CENTER, width=80)
+trv_laser.column("status",     anchor=CENTER, width=110)
 
 trv_laser.heading("dmc",        text="DMC")
 trv_laser.heading("dmc_ori",    text="DMC_ori")
@@ -880,7 +944,7 @@ trv_laser.heading("result",     text="Result")
 trv_laser.heading("status",     text="Status")
 
 trv_laser.grid(row=0, column=0, padx=(20, 0), pady=60, sticky="nsew")
-trv_laser.place(x=40, y=60, height=350)
+trv_laser.place(x=30, y=50, height=360)
 
 fr_3d = Frame(window,width=930,height=480,bg='#FFFFFF', highlightthickness=0)
 fr_3d.place(x=20,y=70)
@@ -926,11 +990,11 @@ def toggle_bypass(event=None):
 
 # Vẽ nút tròn nhỏ (20x20), dùng Canvas, trạng thái màu
 # Nút tròn to hơn, màu viền trùng màu fill (bình thường xám, bật xanh lá)
-BYPASS_CIRCLE_SIZE = 38  # to hơn
-BYPASS_OVAL_PADDING = 6
+BYPASS_CIRCLE_SIZE = 44  # bự hơn bản cũ (38) một chút, dùng chung cho Test Mode & Master Mode
+BYPASS_OVAL_PADDING = 5
 
 bypass_circle = Canvas(fr_quantity, width=BYPASS_CIRCLE_SIZE, height=BYPASS_CIRCLE_SIZE, bg="#FFFFFF", highlightthickness=0, cursor="hand2")
-# mặc định màu xám, outline trùng màu fill
+# mặc định màu đỏ, outline trùng màu fill
 bypass_oval = bypass_circle.create_oval(
     BYPASS_OVAL_PADDING,
     BYPASS_OVAL_PADDING,
@@ -940,7 +1004,7 @@ bypass_oval = bypass_circle.create_oval(
     outline="#ff0000",
     width=3,
 )
-bypass_circle.place(x=140, y=145)
+bypass_circle.place(x=160, y=152)
 
 def toggle_bypass(event=None):
     global bypass_enabled
@@ -948,19 +1012,45 @@ def toggle_bypass(event=None):
     if bypass_enabled:
         bypass_circle.itemconfig(bypass_oval, fill="#28a745", outline="#28a745")  # xanh lá
     else:
-        bypass_circle.itemconfig(bypass_oval, fill="#ff0000", outline="#ff0000")  # xám
+        bypass_circle.itemconfig(bypass_oval, fill="#ff0000", outline="#ff0000")  # đỏ
 
 bypass_circle.bind("<Button-1>", toggle_bypass)
 
 bypass_label = Label(fr_quantity, text="Test Mode ", font=crfont(18), fg="#000", bg="#FFFFFF", anchor=W)
-bypass_label.place(x=10, y=147)
+bypass_label.place(x=10, y=159)
 
 
 laser_manual_btn = Frame(fr_quantity, bg="#f5f5f5", highlightbackground="#00B4E5", highlightthickness=2, bd=0, cursor="hand2")
-laser_manual_btn.place(x=10, y=190, width=195, height=40)
+laser_manual_btn.place(x=10, y=210, width=195, height=40)
 laser_manual_label = Label(laser_manual_btn, text="Laser Manual", font=crfont(18), fg="#000", bg="#f5f5f5", anchor=W)
 laser_manual_label.pack(fill="both", expand=True)
 laser_manual_label.bind("<Button-1>", laser_manual)
+
+master_label = Label(fr_quantity, text="Master Mode", font=crfont(18), fg="#000", bg="#FFFFFF", anchor=W)
+master_label.place(x=10, y=272)
+
+master_circle = Canvas(fr_quantity, width=BYPASS_CIRCLE_SIZE, height=BYPASS_CIRCLE_SIZE, bg="#FFFFFF", highlightthickness=0)
+master_oval = master_circle.create_oval(
+    BYPASS_OVAL_PADDING,
+    BYPASS_OVAL_PADDING,
+    BYPASS_CIRCLE_SIZE - BYPASS_OVAL_PADDING,
+    BYPASS_CIRCLE_SIZE - BYPASS_OVAL_PADDING,
+    fill="#ff0000",
+    outline="#ff0000",
+    width=3,
+)
+master_circle.place(x=190, y=265)
+
+def update_master_ui():
+    """Đồng bộ đèn và nhãn Master Mode trên giao diện."""
+    if master_mode:
+        color = "#28a745"
+        text = master_mode.replace("Master ", "Master: ")
+    else:
+        color = "#ff0000"
+        text = "Master Mode"
+    master_circle.itemconfig(master_oval, fill=color, outline=color)
+    master_label.config(text=text, fg=color if master_mode else "#000")
 
 
 fr_barcode = Frame(fr_3d,width=930,height=200,bg='#FFFFFF', highlightthickness=0)
@@ -987,6 +1077,8 @@ errorlbl.place(x=40,y=430,width=845,height=40)
 img3 = ImageTk.PhotoImage(Image.open('muiten.png'),size=(20,20))
 
 threading.Thread(target=Machine1).start()
+selectscan()
+selectmeter()
 read_leak()
 read_scanner()
 update_top10_leak()

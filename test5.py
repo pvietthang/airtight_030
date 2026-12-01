@@ -1,5 +1,3 @@
-import pyodbc
-from flask import jsonify, request
 
 
 def update_airtight_dmc():
